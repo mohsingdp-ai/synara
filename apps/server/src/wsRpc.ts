@@ -1,4 +1,4 @@
-import { designCanvasAccess, onDesignCanvasAccessChange } from "./designCanvasAccess";
+import { designCanvasAccess } from "./designCanvasAccess";
 import { makeCanvasRpcHandlers, projectExistsFrom } from "./wsCanvasRpc";
 import { AgentGateway } from "./agentGateway/Services/AgentGateway";
 import {
@@ -3062,31 +3062,14 @@ const makeWsRpcHandlersLayer = () =>
                       payload: { providers },
                     })),
                   ),
-                  Stream.merge(
-                    bufferLiveUiStream(serverSettings.streamViews, {
-                      label: "server.settings",
-                      onDroppedEvents: failLiveUiStreamForSnapshotResync,
-                    }).pipe(
-                      Stream.map((settings) => ({
-                        type: "settingsUpdated" as const,
-                        payload: { settings },
-                      })),
-                    ),
-                    // Synara Pro confirmed or lost: clients refetch the config and show or lock
-                    // the canvas. Only the access change rides along, not keybinding issues.
-                    Stream.callback<ServerConfigStreamEvent>((queue) =>
-                      Effect.gen(function* () {
-                        const unwatch = onDesignCanvasAccessChange((designCanvas) => {
-                          Effect.runFork(
-                            Queue.offer(queue, {
-                              type: "configUpdated",
-                              payload: { issues: [], providers: [], designCanvas },
-                            }).pipe(Effect.asVoid),
-                          );
-                        });
-                        yield* Effect.addFinalizer(() => Effect.sync(unwatch));
-                      }),
-                    ),
+                  bufferLiveUiStream(serverSettings.streamViews, {
+                    label: "server.settings",
+                    onDroppedEvents: failLiveUiStreamForSnapshotResync,
+                  }).pipe(
+                    Stream.map((settings) => ({
+                      type: "settingsUpdated" as const,
+                      payload: { settings },
+                    })),
                   ),
                 ),
               ),

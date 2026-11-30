@@ -1,7 +1,6 @@
 import type { ThreadId } from "@synara/contracts";
 import { canvasSelectedItems, readCanvasChatSelection } from "./canvasChatSelection";
 import { makeCanvasLibraryStore } from "./canvasLibraryStore";
-import { isDesignCanvasEnabled } from "./designCanvasAccess";
 
 /**
  * The load-first rule for every canvas-linked turn (the canvas tools' descriptions carry it for
@@ -16,8 +15,6 @@ export const CANVAS_GUIDE_FIRST =
 
 /** Trusted routing metadata only; imported design content never becomes system guidance. */
 export async function canvasTurnContext(stateDir: string, threadId: ThreadId): Promise<string> {
-  // Without Synara Pro a linked chat gets no canvas context: its tools are not offered either.
-  if (!isDesignCanvasEnabled()) return "";
   const store = makeCanvasLibraryStore(stateDir);
   const binding = await store.resolveChat(threadId);
   const selection = readCanvasChatSelection(threadId);

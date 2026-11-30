@@ -14,7 +14,6 @@ import {
   CanvasResourceUpdateInput,
   DESIGN_CANVAS_MAX_LAYERS,
   DESIGN_CANVAS_MAX_SOURCE_BYTES,
-  DESIGN_CANVAS_PRO_REQUIRED_MESSAGE,
   DesignFrameId,
   DesignLayerId,
   ThreadId,
@@ -36,7 +35,6 @@ import { Effect, Schema } from "effect";
 import { canvasSelectedItems, readCanvasChatSelection } from "../canvasChatSelection";
 import { makeCanvasFontService } from "../canvasFonts";
 import { makeCanvasLibraryStore } from "../canvasLibraryStore";
-import { isDesignCanvasEnabled } from "../designCanvasAccess";
 import {
   hasCanvasRenderClient,
   requestCanvasMeasure,
@@ -54,7 +52,6 @@ import { mcpToolResultError, mcpToolResultJson, type McpToolCallResult } from ".
 import { sanitizeToolInputSchema } from "./sanitizeToolInputSchema";
 import { errorText } from "./toolInput";
 import {
-  GatewayToolError,
   READ_ONLY_TOOL_ANNOTATIONS,
   WRITE_TOOL_ANNOTATIONS,
   type ToolEntry,
@@ -542,15 +539,6 @@ export function canvasTurnEndedThread(event: OrchestrationEvent): ThreadId | nul
     : event.payload.threadId;
 }
 
-/**
- * Without Synara Pro (or the development opt-in) agents are not offered the canvas tools,
- * and a call by name answers with the stable refusal instead of running.
- */
-export const designCanvasToolRefusal = (): GatewayToolError | null =>
-  isDesignCanvasEnabled()
-    ? null
-    : new GatewayToolError("pro_required", DESIGN_CANVAS_PRO_REQUIRED_MESSAGE);
-
 /** Clears the activity a thread's agent left on canvases once its turn has ended. */
 export const endCanvasAgentTurn = (stateDir: string, threadId: ThreadId): number =>
   makeCanvasLibraryStore(stateDir).endAgentActivity(threadId);
@@ -606,7 +594,6 @@ export function makeCanvasLibraryTools(input: {
     return {
       requiredCapability: write ? "thread:write" : "thread:read",
       ...(write ? { requiresActiveTurn: true } : {}),
-      unavailable: designCanvasToolRefusal,
       definition: {
         name,
         description,
