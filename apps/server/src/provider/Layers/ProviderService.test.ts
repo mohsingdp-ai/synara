@@ -3273,6 +3273,53 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("treats a Claude launch without an executable as the default `claude`", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-claude-default-executable");
+      const homePath = "/tmp/claude-default-executable";
+      // Imports used to save their copy's launch without the app-wide executable.
+      const initial = yield* provider.startSession(threadId, {
+        provider: "claudeAgent",
+        threadId,
+        providerOptions: { claudeAgent: { homePath } },
+        runtimeMode: "full-access",
+      });
+      assert.ok(initial.resumeCursor);
+      yield* provider.stopRuntimeSession!({ threadId });
+      routing.claude.startSession.mockClear();
+
+      yield* provider.startSession(threadId, {
+        provider: "claudeAgent",
+        threadId,
+        providerOptions: {
+          claudeAgent: { binaryPath: "claude", homePath, enableArtifacts: false },
+        },
+        runtimeMode: "full-access",
+      });
+
+      assert.equal(routing.claude.startSession.mock.calls.length, 1);
+      const resumedStartInput = routing.claude.startSession.mock.calls[0]?.[0] as
+        | { resumeCursor?: unknown }
+        | undefined;
+      assert.deepEqual(resumedStartInput?.resumeCursor, initial.resumeCursor);
+
+      yield* provider.stopRuntimeSession!({ threadId });
+      // A custom executable can be a wrapper with its own store, so it still must match.
+      const custom = yield* Effect.result(
+        provider.startSession(threadId, {
+          provider: "claudeAgent",
+          threadId,
+          providerOptions: {
+            claudeAgent: { binaryPath: "/custom/bin/claude", homePath },
+          },
+          runtimeMode: "full-access",
+        }),
+      );
+      assert.equal(custom._tag, "Failure");
+    }),
+  );
+
   it.effect("skips a native fork through an earlier turn the provider cannot cut at", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
@@ -3786,6 +3833,90 @@ routing.layer("ProviderServiceLive routing", (it) => {
       assert.equal(result._tag, "Failure");
       assert.equal(Option.isNone(yield* directory.getBinding(threadId)), true);
     }),
+  );
+
+  it.effect(
+    "copies a Claude conversation in its source account and binds the copy to the destination",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const directory = yield* ProviderSessionDirectory;
+        const serverSettings = yield* ServerSettingsService;
+        const previous = (yield* serverSettings.getSettings).providerInstances;
+        const threadId = asThreadId("external-import-other-account");
+        const importRoot = fs.mkdtempSync(path.join(os.tmpdir(), "synara-provider-import-dest-"));
+        const workHome = path.join(importRoot, "work");
+        const sourceHome = path.join(importRoot, "home");
+        yield* serverSettings.updateSettings({
+          providerInstances: {
+            ...previous,
+            claude_work: { driver: "claudeAgent", config: { homePath: workHome } },
+            claude_home: { driver: "claudeAgent", config: { homePath: sourceHome } },
+          },
+        });
+        const forkCallCount = routing.claude.forkThread.mock.calls.length;
+        routing.claude.forkThread.mockImplementationOnce((forkInput) =>
+          Effect.succeed({
+            threadId: forkInput.threadId,
+            resumeCursor: { resume: "copy-session" },
+          }),
+        );
+        const input = {
+          threadId,
+          provider: "claudeAgent" as const,
+          externalThreadId: "source-session",
+          sourceCwd: "/repo/project",
+          modelSelection: {
+            provider: "claudeAgent" as const,
+            instanceId: asProviderInstanceId("claude_work"),
+            model: "claude-opus-4-6",
+          },
+          runtimeMode: "approval-required" as const,
+          sourceProviderInstanceId: asProviderInstanceId("claude_home"),
+        };
+
+        const first = yield* provider.importExternalThread!(input);
+
+        const forkInput = routing.claude.forkThread.mock.calls.at(-1)?.[0];
+        assert.equal(forkInput?.providerInstanceId, "claude_work");
+        assert.equal(forkInput?.providerOptions?.claudeAgent?.homePath, workHome);
+        assert.equal(forkInput?.importSource?.providerInstanceId, "claude_home");
+        assert.equal(forkInput?.importSource?.providerOptions?.claudeAgent?.homePath, sourceHome);
+        const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+        assert.equal(binding.providerInstanceId, "claude_work");
+        assert.equal(
+          asRuntimePayloadRecord(binding.runtimePayload).importSourceProviderInstanceId,
+          "claude_home",
+        );
+
+        // A retry with the same accounts adopts the copy; another source account cannot.
+        yield* provider.stopRuntimeSession!({ threadId });
+        assert.deepEqual(yield* provider.importExternalThread!(input), first);
+        assert.equal(routing.claude.forkThread.mock.calls.length - forkCallCount, 1);
+        const otherSource = yield* Effect.result(
+          provider.importExternalThread!({
+            ...input,
+            sourceProviderInstanceId: asProviderInstanceId("claudeAgent"),
+          }),
+        );
+        assert.equal(otherSource._tag, "Failure");
+        const codexFromOtherStore = yield* Effect.result(
+          provider.importExternalThread!({
+            threadId: asThreadId("external-import-codex-other-store"),
+            provider: "codex",
+            externalThreadId: "codex-source",
+            sourceCwd: "/repo/project",
+            modelSelection: { provider: "codex", model: "gpt-5.4" },
+            runtimeMode: "approval-required",
+            sourceProviderInstanceId: asProviderInstanceId("codex_work"),
+          }),
+        );
+        assert.equal(codexFromOtherStore._tag, "Failure");
+
+        yield* provider.stopSession({ threadId });
+        yield* serverSettings.updateSettings({ providerInstances: previous });
+        fs.rmSync(importRoot, { recursive: true, force: true });
+      }),
   );
 
   it.effect("fork source overrides explicit and persisted resume cursors", () =>
@@ -11945,6 +12076,111 @@ idleLruCap.layer("ProviderServiceLive idle LRU runtime cap", (it) => {
       assert.isTrue(yield* idleLruCap.codex.adapter.hasSession(runningThread));
 
       for (const threadId of [runningThread, idleA, idleB, idleC]) {
+        yield* provider.stopSession({ threadId }).pipe(Effect.ignore);
+      }
+    }),
+  );
+});
+
+const idleLruStartupGrace = makeProviderServiceLayer({
+  runtimeIdleStopMs: 60_000,
+  maxIdleRuntimes: 2,
+  runtimeIdleStartupGraceMs: 1_000,
+});
+idleLruStartupGrace.layer("ProviderServiceLive idle LRU startup grace", (it) => {
+  const startFresh = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      yield* provider.startSession(threadId, {
+        provider: "codex",
+        threadId,
+        runtimeMode: "full-access",
+      });
+      yield* idleLruStartupGrace.codex.waitForRuntimeSubscribers();
+      idleLruStartupGrace.codex.updateSession(threadId, (session) => ({
+        ...session,
+        resumeCursor: { resume: `cursor-${threadId}` },
+      }));
+      idleLruStartupGrace.codex.emit({
+        type: "session.started",
+        eventId: asEventId(`grace-started-${threadId}`),
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        threadId,
+        payload: {},
+      });
+    });
+
+  it.effect("keeps freshly started runtimes warm until their first turn arrives", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      // A coordinator creates three threads at once: each runtime starts
+      // idle-ready a moment before its first turn is sent.
+      const threads = ["thread-grace-1", "thread-grace-2", "thread-grace-3"].map(asThreadId);
+      for (const threadId of threads) yield* startFresh(threadId);
+
+      yield* sleep(250);
+      for (const threadId of threads) {
+        assert.isTrue(yield* idleLruStartupGrace.codex.adapter.hasSession(threadId));
+      }
+
+      for (const threadId of threads) {
+        yield* provider.stopSession({ threadId }).pipe(Effect.ignore);
+      }
+    }),
+  );
+
+  it.effect("still enforces the cap once the startup grace expires", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threads = ["thread-grace-a", "thread-grace-b", "thread-grace-c"].map(asThreadId);
+      for (const threadId of threads) yield* startFresh(threadId);
+
+      yield* waitUntilEffect(
+        () =>
+          idleLruStartupGrace.codex.adapter.hasSession(threads[0]!).pipe(Effect.map((has) => !has)),
+        3_000,
+        10,
+        "oldest fresh runtime hibernated after the startup grace",
+      );
+      assert.isTrue(yield* idleLruStartupGrace.codex.adapter.hasSession(threads[1]!));
+      assert.isTrue(yield* idleLruStartupGrace.codex.adapter.hasSession(threads[2]!));
+
+      for (const threadId of threads) {
+        yield* provider.stopSession({ threadId }).pipe(Effect.ignore);
+      }
+    }),
+  );
+
+  it.effect("evicts an idle runtime that already ran a turn before a fresh one", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const usedThread = asThreadId("thread-grace-used");
+      yield* startFresh(usedThread);
+      idleLruStartupGrace.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("grace-used-complete"),
+        provider: "codex",
+        createdAt: new Date().toISOString(),
+        threadId: usedThread,
+        turnId: asTurnId("turn-grace-used"),
+        payload: { state: "completed" },
+      });
+      const freshThreads = ["thread-grace-x", "thread-grace-y"].map(asThreadId);
+      for (const threadId of freshThreads) yield* startFresh(threadId);
+
+      yield* waitUntilEffect(
+        () =>
+          idleLruStartupGrace.codex.adapter.hasSession(usedThread).pipe(Effect.map((has) => !has)),
+        500,
+        10,
+        "used idle runtime hibernated before the startup grace expires",
+      );
+      for (const threadId of freshThreads) {
+        assert.isTrue(yield* idleLruStartupGrace.codex.adapter.hasSession(threadId));
+      }
+
+      for (const threadId of [usedThread, ...freshThreads]) {
         yield* provider.stopSession({ threadId }).pipe(Effect.ignore);
       }
     }),

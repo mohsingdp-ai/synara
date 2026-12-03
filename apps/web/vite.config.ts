@@ -27,22 +27,27 @@ const buildSourcemap =
       : false;
 
 const USED_SHIKI_THEMES = new Set(["github-light", "github-dark"]);
+const USED_PIERRE_THEMES = new Set(["pierre-light", "pierre-dark"]);
 const PRUNED_SHIKI_THEME_ID = "\0synara-pruned-shiki-theme";
 
 // Synara renders all code/diff highlighting via DIFF_THEME_NAMES (github-light,
 // github-dark) and @pierre/theme defaults (pierre-light/pierre-dark). Stub out
-// the other 60+ Shiki theme chunks that @pierre/theming and shiki reference
-// behind dynamic imports so they are not emitted into dist/assets.
+// the other 60+ Shiki and @pierre/theme variant chunks that @pierre/theming and
+// shiki reference behind dynamic imports so they are not emitted into dist/assets.
 function pruneUnusedShikiThemesPlugin(): Plugin {
   return {
     name: "synara-prune-unused-shiki-themes",
     apply: "build",
     enforce: "pre",
     resolveId: {
-      filter: { id: /^(?:@shikijs\/themes|shiki\/themes)\// },
+      filter: { id: /^(?:@shikijs\/themes|shiki\/themes|@pierre\/theme)\// },
       handler(source) {
-        const match = /^(?:@shikijs\/themes|shiki\/themes)\/([^/]+)$/.exec(source);
-        if (match?.[1] && !USED_SHIKI_THEMES.has(match[1])) {
+        const shikiMatch = /^(?:@shikijs\/themes|shiki\/themes)\/([^/]+)$/.exec(source);
+        if (shikiMatch?.[1] && !USED_SHIKI_THEMES.has(shikiMatch[1])) {
+          return PRUNED_SHIKI_THEME_ID;
+        }
+        const pierreMatch = /^@pierre\/theme\/([^/]+)$/.exec(source);
+        if (pierreMatch?.[1] && !USED_PIERRE_THEMES.has(pierreMatch[1])) {
           return PRUNED_SHIKI_THEME_ID;
         }
         return null;
@@ -122,6 +127,12 @@ const PRECOMPRESS_EXTENSIONS = new Set([".js", ".mjs", ".css", ".html", ".svg", 
 // the sidecar file overhead.
 const PRECOMPRESS_MIN_BYTES = 1024;
 
+// A sidecar whose source shrank below threshold or stopped compressing
+// smaller must be removed, not just skipped: emptyOutDir protects full
+// builds, but partial/watch builds would otherwise serve a stale
+// compressed body under a current filename.
+const removeStale = (sidecarPath: string) => fs.rm(sidecarPath, { force: true });
+
 // Emits .gz and .br sidecars next to compressible build outputs so the server
 // can serve precompressed bytes by Accept-Encoding instead of compressing on
 // the request path (apps/server/src/http.ts static route).
@@ -139,11 +150,6 @@ function precompressPlugin(): Plugin {
       const files = (await listFiles(resolvedOutDir)).filter((file) =>
         PRECOMPRESS_EXTENSIONS.has(path.extname(file)),
       );
-      // A sidecar whose source shrank below threshold or stopped compressing
-      // smaller must be removed, not just skipped: emptyOutDir protects full
-      // builds, but partial/watch builds would otherwise serve a stale
-      // compressed body under a current filename.
-      const removeStale = (sidecarPath: string) => fs.rm(sidecarPath, { force: true });
       // Write to a temp file and rename: a watch-build server reading a
       // sidecar mid-write would otherwise get a truncated compressed stream.
       // Rename is atomic within a directory, so readers see either the old
