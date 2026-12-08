@@ -44,6 +44,7 @@ import {
   DEVICE_WS_METHODS,
   ORCHESTRATION_WS_METHODS,
   ORCHESTRATION_STREAM_OVERFLOW_CODE,
+  REMOTE_THREAD_HANDOFF_COMMAND_PREFIX,
   ThreadId,
   WS_BOOTSTRAP_METHOD,
   WS_BOOTSTRAP_PATH,
@@ -67,6 +68,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   type ProjectDevServerEvent,
+  type ProviderPrewarmDraft,
   type ProviderStartOptions,
   type OrchestrationShellStreamEvent,
   type OrchestrationShellStreamItem,
@@ -88,6 +90,7 @@ import {
   Option,
   Path,
   Queue,
+  Schedule,
   Schema,
   Scope,
   Stream,
@@ -155,6 +158,10 @@ import { isGroupContainerKind } from "@synara/shared/projectContainers";
 import { workspaceRootsEqual } from "@synara/shared/threadWorkspace";
 import { WORKSPACE_FILE_WRITE_CONFLICT_CODE } from "@synara/shared/workspaceFileWrite";
 import {
+  LOCAL_PREVIEW_PATH_IS_DIRECTORY_CODE,
+  WORKSPACE_PATH_IS_DIRECTORY_CODE,
+} from "@synara/shared/workspacePathErrors";
+import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
   resolveModelSelectionInstanceId,
@@ -192,7 +199,7 @@ import {
   recordGitHandoffResult,
 } from "./gitHandoffOperations";
 import { DEFAULT_RESOLVED_KEYBINDINGS, Keybindings } from "./keybindings";
-import { createLocalPreviewGrant } from "./localImageFiles";
+import { createLocalPreviewGrant, LocalPreviewPathIsDirectoryError } from "./localImageFiles";
 import { listLocalServers, stopLocalServer } from "./localServerMonitor";
 import {
   archivedWorktreeHasNoOtherOwners,
@@ -219,6 +226,8 @@ import {
   makeDispatchCommandNormalizer,
   withoutRemoteResumeComputerGrant,
 } from "./orchestration/dispatchCommandNormalization";
+import { makeRemoteThreadHandoffHandlers } from "./orchestration/remoteThreadHandoff";
+import { OrchestrationCommandReceiptRepository } from "./persistence/Services/OrchestrationCommandReceipts";
 import { sanitizeOrchestrationEventProviderOptions } from "./orchestration/providerOptionsSecurity";
 import { prepareQuitResume } from "./orchestration/quitResume";
 import { makeImportThreadHandler } from "./orchestration/importThreadRoute";
@@ -230,6 +239,7 @@ import { SidechatExpiryReactor } from "./orchestration/Services/SidechatExpiryRe
 import { ProjectionStateIncompleteError } from "./persistence/Errors";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { shouldPublishThreadShellForEvent } from "./orchestration/threadShellEvents";
+import { draftSessionStartInput } from "./provider/draftSessionPrewarm";
 import { ProviderDiscoveryService } from "./provider/Services/ProviderDiscoveryService";
 import { discoverSkillsCatalog, synaraSkillsDir } from "./provider/skillsCatalog";
 import { recoverUnregisteredGitHubCheckout } from "./project/githubProjectRegistration";
@@ -243,6 +253,7 @@ import { RecapStatsQuery } from "./recapStats";
 import { UsageAnalyticsQuery } from "./usageAnalyticsStats";
 import { ThreadSearchQuery } from "./threadSearch";
 import { redactSensitiveProcessArgs } from "./processArgumentRedaction";
+import { SecretRequestError, secretRequestGate } from "./secrets/SecretRequestGate.ts";
 import { ServerEnvironment } from "./environment/Services/ServerEnvironment";
 import { ExternalMcpService } from "./externalMcp/Services/ExternalMcpService";
 import { McpConnectors } from "./mcpConnectors/Services/McpConnectors";
@@ -261,6 +272,7 @@ import {
   WorkspaceFileConflictError,
   WorkspaceFileDeletedError,
   WorkspaceFileSystem,
+  WorkspacePathIsDirectoryError,
 } from "./workspace/Services/WorkspaceFileSystem";
 import {
   MAX_STREAMS_PER_RPC_CLIENT,
@@ -337,7 +349,8 @@ const MAX_DIAGNOSTIC_ARGS_CHARS = 500;
 // Covers subscribe-vs-projection races on freshly created threads; a thread
 // that truly does not exist still fails, just this much later.
 const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_TIMEOUT_MS = 5_000;
-const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_POLL_MS = 100;
+const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_INITIAL_POLL_MS = 100;
+const THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_MAX_POLL_MS = 1_000;
 
 // Optional device, computer, and project-agent link groups are served on the
 // same socket: one connection, one admission middleware, one exhaustive
@@ -466,6 +479,20 @@ export function toWsRpcError(cause: unknown, fallbackMessage: string) {
     message: cause instanceof Error && cause.message.length > 0 ? cause.message : fallbackMessage,
     cause,
   });
+}
+
+// A bare `Effect.tryPromise` would replace this message with Effect's generic
+// "An error occurred in Effect.tryPromise", so carry the directory signal and
+// the original failure through the RPC boundary.
+function toLocalPreviewGrantError(cause: unknown) {
+  if (cause instanceof LocalPreviewPathIsDirectoryError) {
+    return new WsRpcError({
+      message: cause.message,
+      code: LOCAL_PREVIEW_PATH_IS_DIRECTORY_CODE,
+      retryable: false,
+    });
+  }
+  return cause instanceof Error ? cause : new Error("Failed to create local file preview grant");
 }
 
 // Process-wide so a subscriber's restart chain survives its own reconnects
@@ -600,11 +627,6 @@ const makeWsRpcHandlersLayer = () =>
       const usageAnalyticsQuery = yield* UsageAnalyticsQuery;
       const threadSearchQuery = yield* ThreadSearchQuery;
       const projectionReadModelQuery = yield* ProjectionSnapshotQuery;
-
-      const providerAdapterRegistry = yield* ProviderAdapterRegistry;
-      const providerDiscoveryService = yield* ProviderDiscoveryService;
-      const providerHealth = yield* ProviderHealth;
-      const providerService = yield* ProviderService;
       const lifecycleEvents = yield* ServerLifecycleEvents;
       const runtimeStartup = yield* ServerRuntimeStartup;
       const serverEnvironment = yield* ServerEnvironment;
@@ -640,6 +662,39 @@ const makeWsRpcHandlersLayer = () =>
       );
       const agentGateway = Option.getOrUndefined(yield* Effect.serviceOption(AgentGateway));
       const serverSettings = yield* ServerSettingsService;
+      // A draft is prewarmed only while the server has no thread for it; a chat
+      // that exists starts through its own binding.
+      const prewarmDraftThread = (threadId: ThreadId, draft: ProviderPrewarmDraft | null) =>
+        Effect.gen(function* () {
+          if (draft === null) {
+            yield* providerService.releaseDraftPrewarm?.(threadId) ?? Effect.void;
+            return false;
+          }
+          if (!providerService.prewarmDraftSession) return false;
+          const [thread, project, settings] = yield* Effect.all([
+            projectionReadModelQuery.getThreadShellById(threadId),
+            projectionReadModelQuery.getProjectShellById(draft.projectId),
+            serverSettings.getSettings,
+          ]);
+          const startInput = Option.isSome(thread)
+            ? undefined
+            : draftSessionStartInput({
+                threadId,
+                draft,
+                settings,
+                project: Option.getOrUndefined(project),
+              });
+          if (startInput === undefined) {
+            yield* providerService.releaseDraftPrewarm?.(threadId) ?? Effect.void;
+            return false;
+          }
+          return yield* providerService.prewarmDraftSession(threadId, startInput);
+        });
+
+      const providerAdapterRegistry = yield* ProviderAdapterRegistry;
+      const providerDiscoveryService = yield* ProviderDiscoveryService;
+      const providerHealth = yield* ProviderHealth;
+      const providerService = yield* ProviderService;
       const keepAwake = yield* KeepAwakeService;
       const terminalManager = yield* TerminalManager;
       const textGeneration = yield* TextGeneration;
@@ -807,15 +862,38 @@ const makeWsRpcHandlersLayer = () =>
       // no event that commits during the wait is lost.
       const loadThreadDetailSnapshotWithBootstrapWait = (threadId: ThreadId) =>
         Effect.gen(function* () {
+          const immediate = yield* projectionReadModelQuery.getThreadDetailSnapshotById(threadId);
+          if (Option.isSome(immediate)) {
+            return immediate;
+          }
           const deadline = Date.now() + THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_TIMEOUT_MS;
+          const wake = yield* Queue.sliding<void>(1);
+          const domainEventSubscription = orchestrationEngine.subscribeDomainEvents;
+          if (domainEventSubscription) {
+            const domainEvents = yield* domainEventSubscription;
+            yield* domainEvents.pipe(
+              Stream.filter((event) => isThreadDetailEventFor(event, threadId)),
+              Stream.runForEach(() => Effect.sync(() => Queue.offerUnsafe(wake, undefined))),
+              Effect.forkScoped,
+            );
+          }
+          let pollDelayMs = THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_INITIAL_POLL_MS;
           while (true) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) {
+              return Option.none<OrchestrationThreadDetailSnapshot>();
+            }
+            yield* Effect.sleep(Math.min(pollDelayMs, remainingMs)).pipe(
+              Effect.raceFirst(Queue.take(wake)),
+              Effect.asVoid,
+            );
             const detail = yield* projectionReadModelQuery.getThreadDetailSnapshotById(threadId);
             if (Option.isSome(detail) || Date.now() >= deadline) {
               return detail;
             }
-            yield* Effect.sleep(THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_POLL_MS);
+            pollDelayMs = Math.min(THREAD_DETAIL_SNAPSHOT_BOOTSTRAP_MAX_POLL_MS, pollDelayMs * 2);
           }
-        });
+        }).pipe(Effect.scoped);
 
       const isGlobalGitHubCliError = (error: unknown): error is GitHubCliError =>
         error instanceof GitHubCliError &&
@@ -1396,6 +1474,32 @@ const makeWsRpcHandlersLayer = () =>
         readBinding: readRemoteAccountBinding,
         remoteEntitlement: () => accountSession.remoteEntitlement(),
       });
+      const threadHandoff = makeRemoteThreadHandoffHandlers({
+        environment: serverEnvironment,
+        registry: hostConnectionRegistry,
+        projection: projectionReadModelQuery,
+        receipts: yield* OrchestrationCommandReceiptRepository,
+        discovery: providerDiscoveryService,
+        settings: serverSettings,
+        fileSystem,
+        git,
+        stateDir: config.stateDir,
+        worktreesDir: config.worktreesDir,
+        awaitReady: runtimeStartup.awaitCommandReady,
+        readAccountBinding: readRemoteAccountBinding,
+        isPairedHost: async (environmentId, hostId) => {
+          if (sshHosts.isSshHost(hostId)) {
+            return (await sshHosts.listPaired()).some(
+              (pairing) => pairing.hostId === hostId && pairing.environmentId === environmentId,
+            );
+          }
+          const binding = await readRemoteAccountBinding();
+          if (!binding) return false;
+          const row = await Effect.runPromise(hostTrust.get(binding, environmentId));
+          return Boolean(row?.pairedAt && row.hostId === hostId);
+        },
+        dispatch: dispatchOrchestrationCommand,
+      });
       const hostConnections = makeHostConnectionsPort({
         accountSession,
         registry: hostConnectionRegistry,
@@ -1464,6 +1568,16 @@ const makeWsRpcHandlersLayer = () =>
       if (!remoteConnectionsUnavailableReason(config.stateDir)) {
         const stopConnections = superviseHostConnections(hostConnections, hostConnectionRegistry);
         yield* Effect.addFinalizer(() => Effect.sync(stopConnections));
+        yield* runtimeStartup.awaitCommandReady.pipe(
+          Effect.andThen(
+            threadHandoff.reapWorkspace.pipe(
+              Effect.ignore,
+              Effect.repeat(Schedule.spaced("10 minutes")),
+            ),
+          ),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
       }
       const hostsRpcHandlers = makeHostsRpcHandlers({
         remoteAccess: makeRemoteAccessManagement({
@@ -1612,6 +1726,14 @@ const makeWsRpcHandlersLayer = () =>
       });
 
       return AdmittedWsFeatureRpcGroup.of({
+        [WS_METHODS.remoteThreadHandoff]: (request) =>
+          rpcEffect(threadHandoff.handoff(request), "Conversation handoff failed."),
+        [WS_METHODS.remoteThreadHandoffExport]: (request) =>
+          rpcEffect(threadHandoff.exportToPeer(request), "Conversation handoff export failed."),
+        [WS_METHODS.remoteThreadHandoffReceive]: (request) =>
+          rpcEffect(threadHandoff.receiveFromPeer(request), "Conversation handoff import failed."),
+        [WS_METHODS.remoteThreadHandoffWorkspace]: (request) =>
+          rpcEffect(threadHandoff.workspaceFromPeer(request), "Workspace handoff failed."),
         [WS_METHODS.agentGatewayCall]: (call) =>
           rpcEffect(
             Effect.gen(function* () {
@@ -1628,6 +1750,10 @@ const makeWsRpcHandlersLayer = () =>
         [ORCHESTRATION_WS_METHODS.settleTurnDispatch]: ({ command }) =>
           rpcEffect(
             Effect.gen(function* () {
+              if (command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX))
+                return yield* new WsRpcError({
+                  message: "This command ID is reserved by the server.",
+                });
               const { command: normalizedCommand } = yield* normalizeDispatchCommand({ command });
               const attachmentPrincipal = yield* CurrentManagedAttachmentPrincipal;
               return yield* runtimeStartup
@@ -1649,6 +1775,16 @@ const makeWsRpcHandlersLayer = () =>
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           rpcEffect(
             Effect.gen(function* () {
+              // Only the authenticated receiver may assign cross-computer provenance or receipts.
+              if (
+                command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX) ||
+                (command.type === "thread.meta.update" &&
+                  command.handoff?.sourceEnvironmentId !== undefined)
+              )
+                return yield* new WsRpcError({
+                  message:
+                    "Cross-computer handoff metadata and command IDs are reserved by the server.",
+                });
               const principal = yield* CurrentManagedAttachmentPrincipal;
               if (
                 principal.ownerId.startsWith("remote-device:") &&
@@ -2070,7 +2206,17 @@ const makeWsRpcHandlersLayer = () =>
         [WS_METHODS.projectsSearchLocalEntries]: (input) =>
           rpcEffect(workspaceEntries.searchLocal(input), "Failed to search local entries"),
         [WS_METHODS.projectsReadFile]: (input) =>
-          rpcEffect(workspaceFileSystem.readFile(input), "Failed to read workspace file"),
+          workspaceFileSystem.readFile(input).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof WorkspacePathIsDirectoryError
+                ? new WsRpcError({
+                    message: cause.message,
+                    code: WORKSPACE_PATH_IS_DIRECTORY_CODE,
+                    retryable: false,
+                  })
+                : toWsRpcError(cause, "Failed to read workspace file"),
+            ),
+          ),
         [WS_METHODS.projectsSubscribeFileChange]: (input, { clientId }) =>
           streamAdmission.guard(
             clientId,
@@ -2106,14 +2252,17 @@ const makeWsRpcHandlersLayer = () =>
             })),
             "Failed to resolve file reference outside the workspace",
           ),
+        [WS_METHODS.projectsResolveEntry]: (input) =>
+          rpcEffect(workspaceEntries.resolveEntry(input), "Failed to resolve workspace entry"),
         [WS_METHODS.projectsCreateLocalFilePreviewGrant]: (input) =>
           rpcEffect(
             Effect.gen(function* () {
               // Absolute requests retain their existing explicit-file semantics.
               if (path.isAbsolute(input.path)) {
-                return yield* Effect.tryPromise(() =>
-                  createLocalPreviewGrant({ requestedPath: input.path }),
-                );
+                return yield* Effect.tryPromise({
+                  try: () => createLocalPreviewGrant({ requestedPath: input.path }),
+                  catch: toLocalPreviewGrantError,
+                });
               }
               let workspaceCwd = input.cwd;
               if (input.threadId !== undefined) {
@@ -2139,14 +2288,16 @@ const makeWsRpcHandlersLayer = () =>
                 cwd,
                 requestedPaths: [input.path],
               }).pipe(Effect.provideService(GitCore, git));
-              return yield* Effect.tryPromise(() =>
-                createLocalPreviewGrant({
-                  requestedPath: input.path,
-                  cwd,
-                  homeDir: config.homeDir,
-                  worktreeRoots,
-                }),
-              );
+              return yield* Effect.tryPromise({
+                try: () =>
+                  createLocalPreviewGrant({
+                    requestedPath: input.path,
+                    cwd,
+                    homeDir: config.homeDir,
+                    worktreeRoots,
+                  }),
+                catch: toLocalPreviewGrantError,
+              });
             }),
             "Failed to create local file preview grant",
           ),
@@ -3128,9 +3279,11 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(providerService.compactThread(input), "Failed to compact thread"),
         [WS_METHODS.providerPrewarmThread]: (input) =>
           rpcEffect(
-            (providerService.prewarmSession?.(input) ?? Effect.succeed(false)).pipe(
-              Effect.map((started) => ({ started })),
-            ),
+            (input.draft === undefined
+              ? (providerService.prewarmSession?.({ threadId: input.threadId }) ??
+                Effect.succeed(false))
+              : prewarmDraftThread(input.threadId, input.draft)
+            ).pipe(Effect.map((started) => ({ started }))),
             "Failed to prewarm the thread's provider",
           ),
         [WS_METHODS.providerListCommands]: (input) =>
@@ -3602,6 +3755,18 @@ const makeWsRpcHandlersLayer = () =>
           whenTasksEnabled(rpcEffect(todoService.update(input), "Failed to update task")),
         [WS_METHODS.todoDelete]: (input) =>
           whenTasksEnabled(rpcEffect(todoService.delete(input), "Failed to delete task")),
+        // The host operation consumes the value without publishing it as activity.
+        [WS_METHODS.secretRequestAnswer]: (input) =>
+          Effect.tryPromise({
+            try: (signal) => secretRequestGate.answer(input, signal),
+            catch: (cause) =>
+              new WsRpcError({
+                message:
+                  cause instanceof SecretRequestError
+                    ? cause.message
+                    : "Could not deliver the secret.",
+              }),
+          }),
         [WS_METHODS.subscribeTodoEvents]: (_, { clientId }) =>
           tasksEnabled
             ? streamAdmission.guard(
